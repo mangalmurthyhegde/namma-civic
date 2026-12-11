@@ -1,0 +1,10 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Photos are uploaded and served only through the Express backend (access-controlled
+    // URLs), never directly from the client. Direct client access is denied by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "authorities": [],
+  "departments": [],
+  "geocoder": {
+    "note": "Public Nominatim forbids autocomplete-style use and heavy traffic. This app calls it only for a single address lookup on explicit submit. Swap provider via config for production.",
+    "provider": "nominatim"
+  },
+  "heroVideoNote": "Development-only hotlinked URL from the spec (unverified, rights not confirmed). Before launch, confirm the right to use the video and host a copy in public/assets/. The poster fallback is always used when the video fails, when prefers-reduced-motion is set, or when Save-Data is on.",
+  "heroVideoUrl": "https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20260809_012548_ef22562c-c0ae-4816-ad9d-f8922af4e6a7.mp4",
+  "language": "en",
+  "limits": {
+    "allowedPhotoMime": [
+      "image/jpeg",
+      "image/png",
+      "image/webp"
+    ],
+    "descriptionMax": 2000,
+    "maxPhotoBytes": 5242880,
+    "maxReportsPerUserPerDay": 10,
+    "titleMax": 120
+  },
+  "localities": [],
+  "map": {
+    "attribution": "\u00a9 OpenStreetMap contributors \u00a9 CARTO | Esri, HERE, Garmin, OpenStreetMap contributors, and the GIS user community",
+    "defaultCentre": [
+      12.9716,
+      77.5946
+    ],
+    "defaultZoom": 12,
+    "generalisationMetres": 150,
+    "provider": "CARTO dark_all (with CARTO_API_KEY); Esri World Street Map; openstreetmap.de; OpenStreetMap last resort",
+    "tileUrl": "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=YOUR_KEY",
+    "tileFallbackUrl": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+    "tileLastResortUrl": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    "note": "CARTO key format is ?key= (CARTO's own basemap docs), not ?api_key=. The key lives in the CARTO_API_KEY env var or .env, never in this file or in chat; the server passes it to the browser via /api/public/config because Leaflet requests tiles client-side. The probe rejects a tile under 5 KB: CARTO answers a missing/wrong key with HTTP 200 and a ~2.5 KB 'API KEY REQUIRED' image, so a wrong key falls through to Esri instead of showing watermarks. Without a key the map uses Esri first."
+  },
+  "productName": "Namma Civic",
+  "region": "Bengaluru, Karnataka, India",
+  "retention": {
+    "note": "Retention and deletion rules are configuration, to be set before production use. Deletion requests are recorded and handled manually by the super admin; audit-log entries are retained without unnecessary personal data (see README)."
+  },
+  "tagline": "Report local issues. Follow every update.",
+  "timezone": "Asia/Kolkata",
+  "wards": []
+}

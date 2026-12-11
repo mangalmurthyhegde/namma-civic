@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isStaff() {
+      return signedIn() && request.auth.token.role in ['super_admin', 'department_admin', 'reviewer', 'auditor'];
+    }
+    function isSuperAdmin() { return signedIn() && request.auth.token.role == 'super_admin'; }
+    // Citizens: only their own profile and reports.
+    match /users/{userId} {
+      allow read, update: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn() && request.auth.uid == userId;
+      allow read, update: if isSuperAdmin();
+    }
+    match /reports/{reportId} {
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.keys().hasAll(['category','title','description','lat','lng','ref']);
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid || isStaff());
+      allow update: if isStaff()
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['userId','ref','createdAt']);
+      allow delete: if false;
+    }
+    match /auditLog/{entryId} {
+      allow read: if isStaff();
+      allow create, update, delete: if false; // server-only, via Admin SDK
+    }
+    match /invites/{inviteId} { allow read, write: if isSuperAdmin(); }
+    match /deletionRequests/{reqId} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow read: if isSuperAdmin();
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
