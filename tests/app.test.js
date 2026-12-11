@@ -27,10 +27,12 @@ before(async () => {
 });
 after(async () => {
   // delete every fixture created by these tests
-  for (const id of created.reports) store.remove('reports', id);
-  for (const id of created.users) store.remove('users', id);
+  for (const id of created.reports) await store.remove('reports', id);
+  for (const id of created.users) await store.remove('users', id);
   // remove audit entries tied to created reports/users, plus any TESTFIX-labelled entries
-  store.all('auditLog').forEach(a => { if (created.reports.includes(a.reportId) || created.users.includes(a.actorId) || String(a.detail || '').includes('TESTFIX')) store.remove('auditLog', a.id); });
+  for (const a of await store.all('auditLog')) {
+    if (created.reports.includes(a.reportId) || created.users.includes(a.actorId) || String(a.detail || '').includes('TESTFIX')) await store.remove('auditLog', a.id);
+  }
   await new Promise(res => server.close(res));
 });
 async function req(path, opts = {}) { const r = await fetch(base + path, opts); const body = await r.json().catch(() => ({})); return { r, body }; }
@@ -113,7 +115,7 @@ test('report submission issues a reference ID only after write; ownership enforc
   assert.equal(res.status, 201, resText);
   const d = JSON.parse(resText);
   assert.match(d.ref, /^NC-\d{4}-[A-Z0-9]{6}$/);
-  const rep = store.find('reports', x => x.ref === d.ref)[0];
+  const rep = (await store.find('reports', x => x.ref === d.ref))[0];
   created.reports.push(rep.id);
   // owner can view
   const own = await req('/api/reports/' + d.ref, { headers: auth(a.cookie) });
@@ -124,6 +126,36 @@ test('report submission issues a reference ID only after write; ownership enforc
   // anonymous cannot
   const anon = await req('/api/reports/' + d.ref);
   assert.equal(anon.r.status, 401);
+});
+
+test('photo upload stores the EXIF-stripped image and serves it to the owner only', async () => {
+  const a = await register('photo-test@example.com');
+  // minimal JPEG with a fake GPS EXIF segment (same shape as the strip test)
+  const app1 = Buffer.concat([Buffer.from([0xff, 0xe1]), Buffer.from([0, 10]), Buffer.from('ExifGPS-TESTFIX')]);
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8]), app1, Buffer.from([0xff, 0xda, 0, 8, 1, 2, 3, 4, 5, 6]), Buffer.from([0xff, 0xd9])]);
+  const fd = new FormData();
+  fd.set('category', 'roads-potholes'); fd.set('title', 'TESTFIX pothole with photo');
+  fd.set('description', 'TESTFIX pothole with a photo attached.');
+  fd.set('address', 'Test Street, Bengaluru'); fd.set('lat', '12.9716'); fd.set('lng', '77.5946');
+  fd.set('contactPreference', 'email'); fd.set('consentContact', 'true'); fd.set('consentMap', 'false');
+  fd.set('photo', new Blob([jpeg], { type: 'image/jpeg' }), 'photo.jpg');
+  const res = await fetch(base + '/api/reports', { method: 'POST', headers: { Cookie: a.cookie }, body: fd });
+  const resText = await res.text();
+  assert.equal(res.status, 201, resText);
+  const d = JSON.parse(resText);
+  assert.equal(d.report.hasPhoto, true);
+  const rep = (await store.find('reports', x => x.ref === d.ref))[0];
+  created.reports.push(rep.id);
+  assert.ok(rep.photoPath, 'stored report must record the photo path');
+  const file = await fetch(base + '/api/files/' + rep.photoPath, { headers: { Cookie: a.cookie } });
+  assert.equal(file.status, 200);
+  const buf = Buffer.from(await file.arrayBuffer());
+  assert.equal(buf.includes(Buffer.from('ExifGPS-TESTFIX')), false, 'stored photo must not contain EXIF GPS bytes');
+  assert.equal(buf[0], 0xff); assert.equal(buf[1], 0xd8);
+  // another citizen cannot fetch it
+  const b = await register('photo-other@example.com');
+  const denied = await fetch(base + '/api/files/' + rep.photoPath, { headers: { Cookie: b.cookie } });
+  assert.equal(denied.status, 403);
 });
 
 test('citizen cannot reach staff APIs without a server-verified role', async () => {
@@ -145,9 +177,9 @@ test('internal notes never reach citizen APIs', async () => {
   const resText = await res.text();
   assert.equal(res.status, 201, resText);
   const d = JSON.parse(resText);
-  const rep = store.find('reports', x => x.ref === d.ref)[0];
+  const rep = (await store.find('reports', x => x.ref === d.ref))[0];
   created.reports.push(rep.id);
-  store.update('reports', rep.id, { internalNotes: [{ at: new Date().toISOString(), authorName: 'Staff', note: 'TESTFIX secret internal note' }] });
+  await store.update('reports', rep.id, { internalNotes: [{ at: new Date().toISOString(), authorName: 'Staff', note: 'TESTFIX secret internal note' }] });
   const own = await req('/api/reports/' + d.ref, { headers: auth(a.cookie) });
   assert.equal(JSON.stringify(own.body).includes('secret internal note'), false);
   assert.equal(own.body.internalNotes, undefined);
@@ -193,7 +225,7 @@ test('community support, nearby check, and public report privacy enforced', asyn
   const res = await fetch(base + '/api/reports', { method: 'POST', headers: { Cookie: a.cookie }, body: fd });
   assert.equal(res.status, 201);
   const d = await res.json();
-  const rep = store.find('reports', x => x.ref === d.ref)[0];
+  const rep = (await store.find('reports', x => x.ref === d.ref))[0];
   created.reports.push(rep.id);
 
   // Before staff map approval, public endpoint returns 404 and another citizen cannot support it
@@ -210,7 +242,7 @@ test('community support, nearby check, and public report privacy enforced', asyn
   assert.equal(nearbyOwner.body[0].ref, d.ref);
 
   // Approve for public map -> public report accessible (generalised, no PII), support toggles once per user
-  store.update('reports', rep.id, { mapApproved: true, publicSummary: 'Signal dark near junction' });
+  await store.update('reports', rep.id, { mapApproved: true, publicSummary: 'Signal dark near junction' });
   const pubAfter = await req('/api/public/reports/' + d.ref);
   assert.equal(pubAfter.r.status, 200);
   assert.equal(pubAfter.body.summary, 'Signal dark near junction');

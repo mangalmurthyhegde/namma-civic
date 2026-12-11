@@ -16,13 +16,16 @@ complaint unless that acceptance is recorded on the report.
   Leaflet + OpenStreetMap for maps (provider swappable in `config/app.json`).
 - Backend: Node.js + Express. All privileged logic and all database/storage
   access go through it. No secrets in frontend code.
-- Auth / DB / files: Firebase Auth + Firestore + Cloud Storage via the Admin
-  SDK — **when configured**. No Firebase credentials exist for this project
-  yet, so the app runs on a clearly-labelled **local JSON dev store**
-  (`server/data/`, starts empty) and shows an honest
-  "Firebase not configured — running on local dev store" status in
-  `/api/health` and the staff Admin tab. See `docs/firebase-setup.md`.
-  Never fake Firebase, never invent data.
+- Auth / DB / files: Supabase Auth (passwords) + Gmail OTP (two-step email
+  verification) + Supabase Postgres + Supabase Storage — **when
+  configured**. Without Supabase credentials the app runs on a
+  clearly-labelled **local JSON dev store** (`server/data/`, starts empty)
+  and shows an honest status in `/api/health` and the staff Admin tab.
+  Sessions are stateless JWTs (HS256, `SESSION_SECRET`); see
+  `docs/vercel-deploy.md` for the production setup. The Firebase files
+  (`docs/firebase-setup.md`, `firestore.rules`, `storage.rules`) are kept
+  for reference only — no data ever goes to Firebase. Never fake a
+  backend, never invent data.
 - Email/SMS: provider-gated, off by default. Geocoding: Nominatim, single
   lookup only on explicit submit (no autocomplete/heavy use).
 
@@ -82,9 +85,12 @@ server-side on every staff request.
 | `/about` `/privacy` `/terms` `/accessibility` `/help` | Static pages |
 | `/api/health` `/api/public/stats` `/api/public/map` `/api/analytics` | Public read-only APIs (counts / generalised records only) |
 
-## Data & schema (local dev store; same shape maps to Firestore)
+## Data & schema (same shape in the JSON dev store and in Supabase Postgres)
 
-Collections in `server/data/*.json` (Firestore collection names in brackets):
+Collections in `server/data/*.json` locally; in production the same records
+live in Supabase Postgres tables (see `supabase/migrations/003_app_tables.sql`;
+each row is stored as `{ id, data jsonb, seq }`, and `users` additionally
+mirrors `tokenVersion` in a real integer column for JWT invalidation):
 
 - `users` — `{ id, name, email, phone, passwordHash (scrypt salted hash), role|null, consentGivenAt, createdAt }`
 - `reports` — `{ id, ref (NC-YYYY-XXXXXX, non-sequential, issued only after a successful write), userId, category, title, description, address, lat, lng, contactPreference, consentContact, consentMap, mapApproved, status, statusReason, photoPath, timeline[], internalNotes[], escalated, escalationDue, duplicateOf, publicSummary, source, createdAt, updatedAt, resolvedAt }`
@@ -100,12 +106,12 @@ Locality / ward / zone / department / authority lists live in
 `config/app.json` and are **empty by design** — do not invent ward names or
 official contacts; unavailable data is labelled "unavailable".
 
-Security rules: `firestore.rules` (owner-or-staff reads, server-only audit
-log, staff-only writes) and `storage.rules` (no direct client access; files
-served through access-controlled backend URLs). These rules are written for
-the Firebase setup in `docs/firebase-setup.md`; they have **not** been
-executed against a live Firebase project because no project exists yet —
-see VERIFICATION.md.
+Security rules: `firestore.rules` and `storage.rules` were written for a
+Firebase setup that was never built (`docs/firebase-setup.md`); they are
+kept for reference only. In production, Supabase Row Level Security is
+enabled on every app table with NO public policies (service-role key only),
+and the `report-photos` Storage bucket is private — photos are served only
+through the access-controlled `/api/files/:name` route.
 
 ## Photos & EXIF
 
@@ -139,8 +145,8 @@ owner or authorised staff.
 
 ## Limitations / what needs third-party keys or official participation
 
-- **Firebase project + service-account key** — Auth/Firestore/Storage via
-  Admin SDK (see `docs/firebase-setup.md`). Until then, the local dev store.
+- **Firebase project + service-account key** — not used. The Firebase files
+  are reference-only; production uses Supabase (see `docs/vercel-deploy.md`).
 - **Email/SMS provider** — confirmations and password reset are off by
   default; `/api/auth/forgot` returns a generic message until a provider is
   configured. No provider keys are in this repo.
@@ -174,9 +180,10 @@ marks.
 ## Deployment notes
 
 - Set `NODE_ENV=production`, a long random `SESSION_SECRET`, and serve behind
-  HTTPS (e.g. a reverse proxy). Use Firebase in production (local JSON store
-  is a dev boundary, not a production database).
-- Check current Firebase plan/pricing for Storage before enabling it.
+  HTTPS (e.g. a reverse proxy). For Vercel hosting, follow
+  `docs/vercel-deploy.md` — the app runs on Supabase Postgres + Supabase
+  Storage in production (the local JSON store is a dev boundary, not a
+  production database).
 - `npm install --legacy-peer-deps` is not needed here (no peer conflicts).
 - Do not commit `node_modules/`, `.env`, or `server/data/*.json` (see
   `.gitignore`).

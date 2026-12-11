@@ -1,10 +1,17 @@
 # Namma Civic — Vercel Readiness Report
 
-Prepared after the two-step email authentication implementation. **No
-deployment has been done and nothing has been migrated.** This report is
-the plan for the eventual Vercel move, for a separate decision.
+**Status update (2026-12-11): the migration is IMPLEMENTED.** Options 1A
+(JWT sessions), 2B (Supabase Postgres) and Supabase Storage were chosen
+and built: `server/session.js`, the async Supabase adapter in
+`server/store.js`, `server/storage.js`, `api/index.js` + `vercel.json`,
+`supabase/migrations/003_app_tables.sql`, `scripts/migrate-json-to-supabase.js`.
+See `docs/vercel-deploy.md` for the remaining manual steps (run 003 SQL,
+import the repo in Vercel, set env vars, smoke-test). No deployment has
+been done yet and no data has been migrated — the deployed site starts
+empty. The notes below are kept as the design record; the "cannot deploy"
+verdict no longer applies to the code.
 
-## Verdict
+## Verdict (original, pre-migration)
 
 The app **cannot be deployed to Vercel as-is**. Three runtime assumptions
 break on serverless: in-memory sessions, local JSON files, and a local

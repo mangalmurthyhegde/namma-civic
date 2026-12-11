@@ -12,6 +12,8 @@ const { hashPassword, verifyPassword } = require('../server/auth');
 const supabase = require('../server/supabase');
 const mailer = require('../server/mailer');
 const otp = require('../server/otp');
+const store = require('../server/store');
+const storage = require('../server/storage');
 
 const outbox = []; // [{ to, code, purpose }]
 let failMailer = false;
@@ -73,6 +75,12 @@ function installTestDoubles() {
   // Test-only secrets (never the real ones from .env.local).
   process.env.OTP_HASH_SECRET = 'test-otp-hash-secret-for-automated-tests-only';
   process.env.SESSION_ENCRYPTION_SECRET = 'test-session-encryption-secret-for-automated-tests-only';
+  process.env.SESSION_SECRET = 'test-session-secret-for-automated-tests-only';
+  // Tests run against the local JSON store, never the Supabase adapter:
+  // the fake Supabase clients below have no table access by design.
+  store.__setBackendOverride('json');
+  const memStorage = storage.createMemoryStorage();
+  storage.__setTestStorage(memStorage);
   fake = createFakeSupabase();
   otpStore = otp.createMemoryOtpStore();
   supabase.__setTestClients({ auth: fake.auth, admin: fake.admin });
@@ -86,7 +94,7 @@ function installTestDoubles() {
     outbox.push({ to, code, purpose });
     return { messageId: 'test-message-id' };
   });
-  return { fake, outbox, otpStore };
+  return { fake, outbox, otpStore, memStorage };
 }
 
 function setFailMailer(v) { failMailer = !!v; }

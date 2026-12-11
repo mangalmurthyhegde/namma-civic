@@ -30,10 +30,12 @@ before(async () => {
   await new Promise(res => { server = app.listen(0, () => { base = `http://127.0.0.1:${server.address().port}`; res(); }); });
 });
 after(async () => {
-  for (const id of created.reports) store.remove('reports', id);
-  for (const id of created.users) store.remove('users', id);
-  for (const id of created.invites) store.remove('invites', id);
-  store.all('auditLog').forEach(a => { if (created.users.includes(a.actorId) || String(a.detail || '').includes('TESTFIX')) store.remove('auditLog', a.id); });
+  for (const id of created.reports) await store.remove('reports', id);
+  for (const id of created.users) await store.remove('users', id);
+  for (const id of created.invites) await store.remove('invites', id);
+  for (const a of await store.all('auditLog')) {
+    if (created.users.includes(a.actorId) || String(a.detail || '').includes('TESTFIX')) await store.remove('auditLog', a.id);
+  }
   await new Promise(res => server.close(res));
 });
 async function req(p, opts = {}) { const r = await fetch(base + p, opts); const body = await r.json().catch(() => ({})); return { r, body }; }
@@ -301,7 +303,7 @@ test('15. Supabase connection failure returns 503, not a crash', async () => {
 
 test('16. staff role from an invite survives the OTP flow; citizens stay blocked', async () => {
   const invite = { id: newId('inv'), email: 'otp-staff@example.com', role: 'reviewer', used: false, createdAt: new Date().toISOString() };
-  store.insert('invites', invite);
+  await store.insert('invites', invite);
   created.invites.push(invite.id);
   const { user, cookie } = await registerVerified('otp-staff@example.com');
   assert.equal(user.role, 'reviewer', 'invite role must be applied at registration');
@@ -324,7 +326,7 @@ test('17. civic reporting works with an OTP-verified session', async () => {
   assert.equal(res.status, 201, resText);
   const d = JSON.parse(resText);
   assert.match(d.ref, /^NC-\d{4}-[A-Z0-9]{6}$/);
-  const rep = store.find('reports', x => x.ref === d.ref)[0];
+  const rep = (await store.find('reports', x => x.ref === d.ref))[0];
   created.reports.push(rep.id);
 });
 
@@ -393,7 +395,7 @@ test('20. password reset works end to end (OTP, new password, old password dead)
 
 test('21. legacy local-only account migrates to Supabase Auth on first login', async () => {
   const local = { id: newId('user'), name: 'Legacy User', email: 'otp-legacy@example.com', phone: '', passwordHash: hashPassword('LegacyPass123'), supabaseId: null, emailVerified: false, emailVerifiedAt: null, role: null, consentGivenAt: new Date().toISOString(), createdAt: new Date().toISOString() };
-  store.insert('users', local);
+  await store.insert('users', local);
   created.users.push(local.id);
   const { r, body, pending } = await loginRaw('otp-legacy@example.com', 'LegacyPass123');
   assert.equal(r.status, 200, JSON.stringify(body));
@@ -402,8 +404,32 @@ test('21. legacy local-only account migrates to Supabase Auth on first login', a
   assert.ok(code, 'a verification OTP must be sent for the migrated account');
   const v = await verifyOtp(pending, body.challengeId, code);
   assert.equal(v.r.status, 200);
-  const after = store.get('users', local.id);
+  const after = await store.get('users', local.id);
   assert.ok(after.supabaseId, 'local user must be linked to its Supabase user');
   assert.equal(after.passwordHash, null, 'local password hash must be removed after migration');
   assert.equal(after.emailVerified, true);
+});
+
+test('22. tampered session tokens are rejected', async () => {
+  const { cookie } = await registerVerified('otp-jwt@example.com');
+  const me = await req('/api/auth/me', { headers: { Cookie: cookie } });
+  assert.equal(me.r.status, 200);
+  // Flip one character in the token payload: the signature must fail.
+  const token = cookie.slice('nc_session='.length);
+  const parts = token.split('.');
+  assert.equal(parts.length, 3, 'session cookie must be a JWT');
+  const tampered = `nc_session=${parts[0]}.${parts[1].slice(0, -1)}${parts[1].endsWith('A') ? 'B' : 'A'}.${parts[2]}`;
+  const bad = await req('/api/auth/me', { headers: { Cookie: tampered } });
+  assert.equal(bad.r.status, 401, 'a tampered token must not authenticate');
+  // A token signed with a different secret must also fail.
+  const crypto = require('node:crypto');
+  const otherKey = crypto.createHash('sha256').update('a-different-secret').digest();
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({ sub: 'user_x', role: null, tv: 0, iat: 0, exp: 9999999999 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', otherKey).update(`${header}.${body}`).digest().toString('base64url');
+  const forged = await req('/api/auth/me', { headers: { Cookie: `nc_session=${header}.${body}.${sig}` } });
+  assert.equal(forged.r.status, 401, 'a token signed with another secret must not authenticate');
+  // The genuine cookie still works.
+  const again = await req('/api/auth/me', { headers: { Cookie: cookie } });
+  assert.equal(again.r.status, 200);
 });

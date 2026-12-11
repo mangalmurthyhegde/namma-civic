@@ -16,21 +16,29 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const store = require('./store');
-const { verifyPassword, newToken, newId, newReferenceId, generalisedLocation, encryptPending, decryptPending } = require('./auth');
+const { verifyPassword, newId, newReferenceId, generalisedLocation, encryptPending, decryptPending } = require('./auth');
 const { stripMetadata } = require('./exif');
 const { getAuthClient, getAdminClient, isSupabaseConfigured } = require('./supabase');
+const storage = require('./storage');
 const otp = require('./otp');
 
 const app = express();
+// Vercel runs behind a proxy: trust it so secure cookies and the rate
+// limiters see the real client IP.
+app.set('trust proxy', 1);
+// Express 4 does not forward rejections from async route handlers to the
+// error middleware; wrap async handlers so a rejected promise becomes a
+// 500 via next(err) instead of crashing the process.
+for (const m of ['get', 'post', 'patch']) {
+  const orig = app[m].bind(app);
+  app[m] = (pathArg, ...handlers) => orig(pathArg, ...handlers.map(h => (typeof h === 'function' && h.constructor.name === 'AsyncFunction' ? async (req, res, next) => Promise.resolve(h(req, res, next)).catch(next) : h)));
+}
 const PORT = process.env.PORT || 3000;
 const appConfig = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'app.json'), 'utf8'));
 const categories = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'categories.json'), 'utf8')).categories;
-const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
 
 app.use(helmet({ contentSecurityPolicy: false })); // CSP set below with Leaflet/CDN allowances
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   res.setHeader('Content-Security-Policy',
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://tile.openstreetmap.org https://tile.openstreetmap.de https://server.arcgisonline.com https://*.basemaps.cartocdn.com; connect-src 'self' https://nominatim.openstreetmap.org https://tile.openstreetmap.org https://tile.openstreetmap.de https://server.arcgisonline.com https://*.basemaps.cartocdn.com; media-src 'self' https://d8j0ntlcm91z4.cloudfront.net; frame-src 'none'; object-src 'none'; base-uri 'self'");
   next();
@@ -42,57 +50,70 @@ app.use('/css', express.static(path.join(__dirname, '..', 'public', 'css')));
 app.use('/js', express.static(path.join(__dirname, '..', 'public', 'js')));
 app.use('/fonts', express.static(path.join(__dirname, '..', 'public', 'fonts')));
 app.use('/vendor', express.static(path.join(__dirname, '..', 'public', 'vendor')));
-app.use('/uploads', express.static(UPLOAD_DIR)); // files are served only via /api/files/:id; this is a fallback guard (see note in README)
+// Local-dev fallback only: when Supabase Storage is configured, photos live
+// in the private bucket and are served only via /api/files/:name (auth
+// checked). The static fallback is mounted only for local dev without
+// Supabase, where uploads/ is the store.
+if (!storage.isStorageConfigured()) app.use('/uploads', express.static(storage.UPLOAD_DIR));
 
-// ---------- sessions (opaque token in httpOnly cookie) ----------
-// Sessions live in a server-side Map: token -> { userId, expiresAt }.
-// A session is created ONLY after both auth steps succeed (password via
-// Supabase Auth + Gmail OTP). Tokens expire after 7 days and are checked on
-// every lookup; logout and password reset delete them server-side.
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const sessions = new Map(); // token -> { userId, expiresAt }
+// ---------- sessions (stateless JWT in httpOnly cookie) ----------
+// Sessions are signed JWTs (HS256, SESSION_SECRET) — no server state, so
+// they survive across serverless invocations. A session is created ONLY
+// after both auth steps succeed (password via Supabase Auth + Gmail OTP).
+// The token carries { sub, role, tv, iat, exp } (see server/session.js);
+// tv (tokenVersion) must match the user's current tokenVersion in the
+// store, so a password reset invalidates all earlier tokens at once.
+// Logout is "delete the cookie": there is nothing server-side to delete.
+const { SESSION_TTL_MS, signSession, verifySessionToken } = require('./session');
 function sessionCookieOpts(maxAgeMs) {
   return { httpOnly: true, sameSite: 'lax', path: '/', maxAge: maxAgeMs, secure: process.env.NODE_ENV === 'production' };
 }
 function createSession(res, user) {
-  const token = newToken();
-  sessions.set(token, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
+  const token = signSession(user); // throws when SESSION_SECRET is missing
   res.cookie('nc_session', token, sessionCookieOpts(SESSION_TTL_MS));
   return token;
 }
-function destroySession(token) { if (token) sessions.delete(token); }
-function destroyUserSessions(userId) {
-  for (const [token, s] of sessions) if (s.userId === userId) sessions.delete(token);
+// Invalidate every session for a user by bumping their tokenVersion.
+async function invalidateUserSessions(userId) {
+  const user = await store.get('users', userId);
+  if (!user) return;
+  await store.update('users', userId, { tokenVersion: (user.tokenVersion || 0) + 1 });
 }
 function parseCookies(req) {
   const out = {};
   (req.headers.cookie || '').split(';').forEach(p => { const [k, ...v] = p.trim().split('='); if (k) out[k] = decodeURIComponent(v.join('=')); });
   return out;
 }
-function currentUser(req) {
+async function currentUser(req) {
   const token = parseCookies(req).nc_session || (req.headers.authorization || '').replace(/^Bearer /i, '');
   if (!token) return null;
-  const sess = sessions.get(token);
-  if (!sess) return null;
-  if (sess.expiresAt <= Date.now()) { sessions.delete(token); return null; }
-  return store.get('users', sess.userId);
+  const payload = verifySessionToken(token);
+  if (!payload) return null;
+  const user = await store.get('users', payload.sub);
+  if (!user) return null;
+  if ((user.tokenVersion || 0) !== (payload.tv || 0)) return null;
+  return user;
 }
-function requireAuth(req, res, next) {
-  const u = currentUser(req);
-  if (!u) return res.status(401).json({ error: 'Sign in required.' });
-  req.user = u; next();
+async function requireAuth(req, res, next) {
+  try {
+    const u = await currentUser(req);
+    if (!u) return res.status(401).json({ error: 'Sign in required.' });
+    req.user = u; next();
+  } catch (err) { next(err); }
 }
 const STAFF_ROLES = ['super_admin', 'department_admin', 'reviewer', 'auditor'];
 function requireStaff(...roles) {
-  return (req, res, next) => {
-    const u = currentUser(req);
-    if (!u || !u.role || !STAFF_ROLES.includes(u.role)) return res.status(403).json({ error: 'Staff access required. This area is not available to citizen accounts.' });
-    if (roles.length && !roles.includes(u.role)) return res.status(403).json({ error: 'Your role does not allow this action.' });
-    req.user = u; next();
+  return async (req, res, next) => {
+    try {
+      const u = await currentUser(req);
+      if (!u || !u.role || !STAFF_ROLES.includes(u.role)) return res.status(403).json({ error: 'Staff access required. This area is not available to citizen accounts.' });
+      if (roles.length && !roles.includes(u.role)) return res.status(403).json({ error: 'Your role does not allow this action.' });
+      req.user = u; next();
+    } catch (err) { next(err); }
   };
 }
-function audit(actor, action, reportId, detail) {
-  store.insert('auditLog', { id: newId('audit'), at: new Date().toISOString(), actorId: actor ? actor.id : null, actorRole: actor ? (actor.role || 'citizen') : 'system', action, reportId: reportId || null, detail: detail || '' });
+async function audit(actor, action, reportId, detail) {
+  await store.insert('auditLog', { id: newId('audit'), at: new Date().toISOString(), actorId: actor ? actor.id : null, actorRole: actor ? (actor.role || 'citizen') : 'system', action, reportId: reportId || null, detail: detail || '' });
 }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function fmtDate(iso) {
@@ -292,7 +313,7 @@ function emptyState(icon, title, text, cta) {
 const DISCLAIMER = `<p class="notice"><strong data-i18n="disclaimer.strong">Independent project:</strong> <span data-i18n="disclaimer.text">Namma Civic is an independent civic-tech project, not a government service. Submitting a report here does not file a complaint with any authority.</span></p>`;
 
 // ---------- static / landing pages ----------
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
   const hero = `<section class="hero" aria-labelledby="hero-heading">
   <div class="hero-scrim" aria-hidden="true"></div>
   <div class="page">
@@ -331,7 +352,7 @@ app.get('/', (req, res) => {
 });
 
 function staticPage(title, heading, html, key) {
-  return (req, res) => page(res, title, `<section class="section"><div class="container narrow"><h1${key ? ` data-i18n="${key}"` : ''}>${esc(heading)}</h1>${DISCLAIMER}${html}</div></section>`);
+  return async (req, res) => page(res, title, `<section class="section"><div class="container narrow"><h1${key ? ` data-i18n="${key}"` : ''}>${esc(heading)}</h1>${DISCLAIMER}${html}</div></section>`);
 }
 app.get('/about', staticPage('About', 'About Namma Civic', `
 <p data-i18n="about.intro">Namma Civic is an independent community project that helps Bengaluru residents report public-infrastructure and civic-service problems and follow their status. It is <strong>not</strong> operated, endorsed by, or integrated with BBMP, the Greater Bengaluru Authority, Bengaluru Traffic Police, BWSSB, BESCOM, or any department, unless an authorised integration is added later.</p>
@@ -360,7 +381,7 @@ app.get('/help', staticPage('Help', 'Help', `
 
 // ---------- app pages (continued below) ----------
 // ---------- app pages ----------
-app.get('/auth', (req, res) => page(res, 'Sign in', `<section class="auth-split" id="auth-split">
+app.get('/auth', async (req, res) => page(res, 'Sign in', `<section class="auth-split" id="auth-split">
 <div class="auth-art-wrap" id="auth-art-wrap">
 <a class="auth-art-brand" href="/"><span class="auth-brand-mark" aria-hidden="true">N</span><span>Namma Civic</span></a>
 <div class="auth-art-stage" id="auth-art-stage" aria-hidden="true"><svg viewBox="0 0 640 620" role="img" aria-label="Illustration of a person wearing sunglasses reflecting two friendly monsters">
@@ -472,7 +493,7 @@ app.get('/auth', (req, res) => page(res, 'Sign in', `<section class="auth-split"
 </div></div>
 </section>`, { pageScripts: ['/js/auth.js', '/js/auth-anim.js'] }));
 
-app.get('/report', (req, res) => page(res, 'Report an issue', `<section class="section"><div class="container narrow">
+app.get('/report', async (req, res) => page(res, 'Report an issue', `<section class="section"><div class="container narrow">
 <div class="page-intro">
   <p class="eyebrow" data-i18n="report.eyebrow">Bengaluru Civic Reporting</p>
   <h1 data-i18n="report.heading">Report an issue</h1>
@@ -595,10 +616,10 @@ app.get('/report', (req, res) => page(res, 'Report an issue', `<section class="s
 <div id="report-success" hidden></div>
 </div></section>`, { leaflet: true, pageScripts: ['/js/report.js'] }));
 
-app.get('/confirm', (req, res) => {
+app.get('/confirm', async (req, res) => {
   const ref = String(req.query.ref || '').trim().toUpperCase();
-  const user = currentUser(req);
-  const rep = ref && user ? store.find('reports', x => x.ref === ref && x.userId === user.id)[0] : null;
+  const user = await currentUser(req);
+  const rep = ref && user ? (await store.find('reports', x => x.ref === ref && x.userId === user.id))[0] : null;
   page(res, 'Report submitted', `<section class="section"><div class="container narrow">
   <h1 data-i18n="confirm.title">Report submitted</h1>
   <div class="plain-block">
@@ -625,7 +646,7 @@ app.get('/confirm', (req, res) => {
   </div></section>`, { pageScripts: ['/js/confirm.js'] });
 });
 
-app.get('/track', (req, res) => page(res, 'Track a report', `<section class="section"><div class="container narrow">
+app.get('/track', async (req, res) => page(res, 'Track a report', `<section class="section"><div class="container narrow">
 <h1 data-i18n="track.heading">Track a report</h1>${DISCLAIMER}
 <p data-i18n="track.intro">Sign in is required. Reports are shown only to the verified owner or authorised staff — a reference ID alone is not enough.</p>
 <form id="track-form" class="plain-block" novalidate><div class="field"><label for="t-ref" data-i18n="track.refLabel">Reference ID</label>
@@ -634,18 +655,18 @@ app.get('/track', (req, res) => page(res, 'Track a report', `<section class="sec
 <button class="btn btn-primary" type="submit" data-i18n="track.button">Track report</button></form>
 <div id="track-result"></div></div></section>`, { pageScripts: ['/js/track.js'] }));
 
-app.get('/dashboard', (req, res) => page(res, 'My Reports', `<section class="section"><div class="container">
+app.get('/dashboard', async (req, res) => page(res, 'My Reports', `<section class="section"><div class="container">
 <div class="page-head-row"><div><h1 data-i18n="dashboard.heading">My Reports</h1><p class="muted" data-i18n="dashboard.intro">Only your own submitted reports are shown here.</p></div><a class="btn btn-primary" href="/report" data-i18n="nav.report">Report an issue</a></div>
 <div id="dashboard-content"><p>Loading…</p></div>
 <p class="muted"><a href="/profile" data-i18n="dashboard.profile">Profile &amp; privacy</a></p></div></section>`, { pageScripts: ['/js/dashboard.js'] }));
 
-app.get('/profile', (req, res) => page(res, 'Profile & privacy', `<section class="section"><div class="container narrow">
+app.get('/profile', async (req, res) => page(res, 'Profile & privacy', `<section class="section"><div class="container narrow">
 <h1 data-i18n="profile.title">Profile &amp; privacy</h1><div id="profile-content" class="plain-block"><p>Loading…</p></div>
 <div class="plain-block"><h2 data-i18n="profile.deleteTitle">Account deletion</h2><p data-i18n="profile.deleteText">You can request deletion of your account and personal data. The request is recorded and handled by the super admin; audit-log entries are retained without unnecessary personal data.</p>
 <button class="btn btn-danger" type="button" id="delete-request-btn" data-i18n="profile.deleteBtn">Request account deletion</button>
 <p id="delete-msg" class="hint" aria-live="polite"></p></div></div></section>`, { pageScripts: ['/js/profile.js'] }));
 
-app.get('/map', (req, res) => page(res, 'Public Map', `<section class="section"><div class="container">
+app.get('/map', async (req, res) => page(res, 'Public Map', `<section class="section"><div class="container">
 <div class="page-head-row"><div><h1 data-i18n="map.heading">Public Issue Map</h1><p class="muted" data-i18n="map.intro">Only reports the reporter consented to share and staff approved are shown, at a generalised location (about 100–200 m). No names, contact details, exact addresses, or photos are published.</p></div><a class="btn btn-primary" href="/report" data-i18n="nav.report">Report an issue</a></div>
 <div id="map-filters" class="filters" hidden>
   <label><span data-i18n="map.search">Search</span> <input type="search" id="map-search" data-i18n-ph="map.searchPh" placeholder="Reference ID or summary"></label>
@@ -660,7 +681,7 @@ app.get('/map', (req, res) => page(res, 'Public Map', `<section class="section">
 <div id="map-list" aria-live="polite"></div>
 </div></section>`, { leaflet: true, pageScripts: ['/js/map.js'] }));
 
-app.get('/issue/:ref', (req, res) => {
+app.get('/issue/:ref', async (req, res) => {
   const ref = String(req.params.ref || '').trim().toUpperCase();
   page(res, `Issue ${ref}`, `<section class="section"><div class="container narrow">
   <p class="muted"><a href="/map" data-i18n="issue.back">Back to Public Map</a></p>
@@ -669,13 +690,13 @@ app.get('/issue/:ref', (req, res) => {
   </div></section>`, { pageScripts: ['/js/issue.js'] });
 });
 
-app.get('/analytics', (req, res) => page(res, 'Analytics', `<section class="section"><div class="container">
+app.get('/analytics', async (req, res) => page(res, 'Analytics', `<section class="section"><div class="container">
 <h1 data-i18n="analytics.title">Analytics</h1><p class="muted" data-i18n="analytics.intro">Based only on records stored in the database. No figures are invented.</p>
 <div class="filters"><label><span data-i18n="analytics.from">From</span> <input type="date" id="an-from"></label><label><span data-i18n="analytics.to">To</span> <input type="date" id="an-to"></label>
 <button class="btn btn-secondary" id="an-apply" type="button" data-i18n="analytics.apply">Apply</button></div>
 <div id="analytics-content"><p>Loading…</p></div></div></section>`, { pageScripts: ['/js/analytics.js'] }));
 
-app.get('/staff', (req, res) => page(res, 'Staff Portal', `<section class="section"><div class="container wide">
+app.get('/staff', async (req, res) => page(res, 'Staff Portal', `<section class="section"><div class="container wide">
 <h1 data-i18n="staff.title">Staff Portal</h1><p class="muted" data-i18n="staff.intro">Separate, protected workspace. Not linked from public navigation.</p>
 <div id="staff-gate"><p>Loading…</p></div>
 <div id="staff-app" hidden>
@@ -708,10 +729,10 @@ app.get('/staff', (req, res) => page(res, 'Staff Portal', `<section class="secti
 </div></div></section>`, { pageScripts: ['/js/staff.js'] }));
 
 // ---------- public API ----------
-app.get('/api/health', (req, res) => res.json({ ok: true, backend: store.mode(), time: new Date().toISOString() }));
-app.get('/api/public/config', (req, res) => res.json({ productName: appConfig.productName, categories, backend: store.mode(), firebaseConfigured: store.firebaseConfigured(), cartoApiKey: (process.env.CARTO_API_KEY || '').trim() || null })); // key reaches the browser by design: Leaflet requests tiles client-side. CARTO basemap keys are client-side keys (free, 5M tiles/month); never put a key here that unlocks other services.
-app.get('/api/public/stats', (req, res) => {
-  const reports = store.all('reports');
+app.get('/api/health', async (req, res) => res.json({ ok: true, backend: store.mode(), time: new Date().toISOString() }));
+app.get('/api/public/config', async (req, res) => res.json({ productName: appConfig.productName, categories, backend: store.mode(), firebaseConfigured: store.firebaseConfigured(), cartoApiKey: (process.env.CARTO_API_KEY || '').trim() || null })); // key reaches the browser by design: Leaflet requests tiles client-side. CARTO basemap keys are client-side keys (free, 5M tiles/month); never put a key here that unlocks other services.
+app.get('/api/public/stats', async (req, res) => {
+  const reports = await store.all('reports');
   const pub = reports.filter(r => r.consentMap && r.mapApproved);
   res.json({ total: reports.length, inProgress: reports.filter(r => ['under_review', 'assigned', 'in_progress'].includes(r.status)).length, resolved: reports.filter(r => r.status === 'resolved').length, publicOnMap: pub.length });
 });
@@ -735,11 +756,13 @@ function publicMapEntry(r, userId, distMetres = null) {
     ...(distMetres !== null ? { distanceMetres: Math.round(distMetres / 50) * 50 } : {})
   };
 }
-app.get('/api/public/map', (req, res) => {
+app.get('/api/public/map', async (req, res) => {
   const { category, status, search, days, lat, lng, radius } = req.query;
-  const user = currentUser(req);
+  // Optional identity only (supportedByMe): a store error must not break
+  // this public endpoint — treat the visitor as anonymous instead.
+  const user = await currentUser(req).catch(() => null);
   const userId = user ? user.id : null;
-  let rows = store.all('reports').filter(r => r.consentMap && r.mapApproved && r.lat != null);
+  let rows = (await store.all('reports')).filter(r => r.consentMap && r.mapApproved && r.lat != null);
   if (category) rows = rows.filter(r => r.category === category);
   if (status) rows = rows.filter(r => r.status === status);
   if (days && Number.isFinite(Number(days))) {
@@ -767,10 +790,11 @@ app.get('/api/public/map', (req, res) => {
   rows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   res.json(rows.map(r => publicMapEntry(r, userId)));
 });
-app.get('/api/public/reports/:ref', (req, res) => {
-  const r = store.find('reports', x => x.ref === req.params.ref.toUpperCase())[0];
+app.get('/api/public/reports/:ref', async (req, res) => {
+  const r = (await store.find('reports', x => x.ref === req.params.ref.toUpperCase()))[0];
   if (!r || !r.consentMap || !r.mapApproved) return res.status(404).json({ error: 'Public report not found.' });
-  const user = currentUser(req);
+  // Optional identity only (supportedByMe): fail soft to anonymous.
+  const user = await currentUser(req).catch(() => null);
   const base = publicMapEntry(r, user ? user.id : null);
   const safeTimeline = (r.timeline || []).map(t => ({
     at: t.at,
@@ -781,9 +805,9 @@ app.get('/api/public/reports/:ref', (req, res) => {
   }));
   res.json({ ...base, timeline: safeTimeline });
 });
-app.get('/api/analytics', (req, res) => {
+app.get('/api/analytics', async (req, res) => {
   const { from, to } = req.query;
-  let rows = store.all('reports');
+  let rows = await store.all('reports');
   if (from) rows = rows.filter(r => r.createdAt >= from);
   if (to) rows = rows.filter(r => r.createdAt <= to + 'T23:59:59.999Z');
   const byCategory = {}, byStatus = {};
@@ -844,7 +868,7 @@ app.post('/api/auth/register', authLimiter, sameOrigin, async (req, res) => {
   if (!consent) return res.status(400).json({ error: 'Consent is required to create an account.' });
   if (phone && !/^\+?[0-9\s\-()]{7,16}$/.test(String(phone))) return res.status(400).json({ error: 'Enter a valid phone number.' });
   const normalizedEmail = String(email).toLowerCase();
-  const existing = store.find('users', u => u.email.toLowerCase() === normalizedEmail)[0];
+  const existing = (await store.find('users', u => u.email.toLowerCase() === normalizedEmail))[0];
   if (existing) return res.status(409).json({ error: 'An account with this email already exists.' });
   if (!isSupabaseConfigured() || !otp.isOtpConfigured()) {
     return res.status(503).json({ error: 'Email verification is not configured yet. Contact the administrator.' });
@@ -867,14 +891,14 @@ app.post('/api/auth/register', authLimiter, sameOrigin, async (req, res) => {
   } else {
     supabaseUserId = created.user.id;
   }
-  const invite = store.find('invites', i => i.email.toLowerCase() === normalizedEmail && !i.used)[0];
+  const invite = (await store.find('invites', i => i.email.toLowerCase() === normalizedEmail && !i.used))[0];
   // No local password hash is stored for new accounts: Supabase Auth is the
   // only password authority. emailVerified stays false until the Gmail OTP
   // succeeds — no session is issued before that.
   const user = { id: newId('user'), name: String(name).trim(), email: normalizedEmail, phone: phone || '', passwordHash: null, supabaseId: supabaseUserId, emailVerified: false, emailVerifiedAt: null, role: null, consentGivenAt: new Date().toISOString(), createdAt: new Date().toISOString() };
-  if (invite) { user.role = invite.role; invite.used = true; store.update('invites', invite.id, { used: true, usedBy: user.id }); }
-  store.insert('users', user);
-  audit(user, 'user_registered', null, `Account created for ${normalizedEmail} (email verification pending)`);
+  if (invite) { user.role = invite.role; invite.used = true; await store.update('invites', invite.id, { used: true, usedBy: user.id }); }
+  await store.insert('users', user);
+  await audit(user, 'user_registered', null, `Account created for ${normalizedEmail} (email verification pending)`);
   const step = await startOtpStep(res, user, supabaseUserId, 'register');
   if (step.error) {
     const mapped = mapOtpError(step.error);
@@ -892,7 +916,7 @@ app.post('/api/auth/login', authLimiter, sameOrigin, async (req, res) => {
   if (!isSupabaseConfigured() || !otp.isOtpConfigured()) {
     return res.status(503).json({ error: 'Email verification is not configured yet. Contact the administrator.' });
   }
-  const localUser = store.find('users', u => u.email.toLowerCase() === normalizedEmail)[0];
+  const localUser = (await store.find('users', u => u.email.toLowerCase() === normalizedEmail))[0];
   let supabaseUserId = localUser && localUser.supabaseId ? localUser.supabaseId : null;
   let supabaseUser = null;
   // Step 1 — password validation through Supabase Auth. Supabase tokens are
@@ -915,7 +939,7 @@ app.post('/api/auth/login', authLimiter, sameOrigin, async (req, res) => {
     } else {
       supabaseUserId = created.user.id; supabaseUser = created.user;
     }
-    store.update('users', localUser.id, { supabaseId: supabaseUserId, passwordHash: null });
+    await store.update('users', localUser.id, { supabaseId: supabaseUserId, passwordHash: null });
   } else {
     const signIn = await supabaseSignIn(normalizedEmail, String(password));
     if (signIn.error && signIn.error.code === 'supabase_unavailable') return res.status(503).json({ error: 'Sign-in is unavailable right now. Try again in a minute.' });
@@ -928,10 +952,10 @@ app.post('/api/auth/login', authLimiter, sameOrigin, async (req, res) => {
   if (!user) {
     const metaName = (supabaseUser && supabaseUser.user_metadata && supabaseUser.user_metadata.name) || '';
     user = { id: newId('user'), name: metaName, email: normalizedEmail, phone: '', passwordHash: null, supabaseId: supabaseUserId, emailVerified: false, emailVerifiedAt: null, role: null, consentGivenAt: new Date().toISOString(), createdAt: new Date().toISOString() };
-    store.insert('users', user);
+    await store.insert('users', user);
   } else if (!user.supabaseId) {
-    store.update('users', user.id, { supabaseId: supabaseUserId });
-    user = store.get('users', user.id);
+    await store.update('users', user.id, { supabaseId: supabaseUserId });
+    user = await store.get('users', user.id);
   }
   // Users who never finished registration verify under the 'register'
   // purpose; verified users under 'login'. Either way the OTP must pass.
@@ -946,8 +970,9 @@ app.post('/api/auth/login', authLimiter, sameOrigin, async (req, res) => {
   }
   res.json({ ok: true, step: 'otp_required', challengeId: step.challengeId, user: publicUser(user) });
 });
-app.post('/api/auth/logout', (req, res) => {
-  const token = parseCookies(req).nc_session; destroySession(token);
+app.post('/api/auth/logout', async (req, res) => {
+  // JWT sessions are stateless: nothing server-side to delete — clearing
+  // the cookie is the whole logout.
   clearPendingCookie(res);
   res.clearCookie('nc_session', { path: '/' }); res.json({ ok: true });
 });
@@ -991,18 +1016,23 @@ app.post('/api/auth/otp/verify', otpLimiter, sameOrigin, async (req, res) => {
   if (result.status === 'too_many_attempts') return res.status(429).json({ error: 'Too many incorrect attempts. Request a new code.' });
   if (result.status !== 'ok') return res.status(400).json({ error: 'This code is no longer valid. Request a new one.' });
   // Success — the challenge is atomically consumed (it cannot be replayed).
-  const user = store.get('users', pending.localUserId);
+  const user = await store.get('users', pending.localUserId);
   if (!user || user.email.toLowerCase() !== String(pending.email).toLowerCase()) {
     return res.status(401).json({ error: 'Your verification session expired. Sign in again.' });
   }
   if (pending.purpose === 'register' && !user.emailVerified) {
-    store.update('users', user.id, { emailVerified: true, emailVerifiedAt: new Date().toISOString() });
-    audit(user, 'email_verified', null, `Email verified for ${user.email}`);
+    await store.update('users', user.id, { emailVerified: true, emailVerifiedAt: new Date().toISOString() });
+    await audit(user, 'email_verified', null, `Email verified for ${user.email}`);
   }
-  const fresh = store.get('users', user.id);
+  const fresh = await store.get('users', user.id);
   clearPendingCookie(res);
-  createSession(res, fresh);
-  audit(fresh, 'otp_verified', null, `Two-step sign-in completed (${pending.purpose})`);
+  try {
+    createSession(res, fresh);
+  } catch {
+    // SESSION_SECRET is not configured: fail closed, never issue a session.
+    return res.status(503).json({ error: 'Sign-in is unavailable right now. Try again in a minute.' });
+  }
+  await audit(fresh, 'otp_verified', null, `Two-step sign-in completed (${pending.purpose})`);
   res.json({ ok: true, user: publicUser(fresh) });
 });
 // Forgot password — real OTP-based reset (no longer a stub).
@@ -1017,7 +1047,7 @@ app.post('/api/auth/forgot', authLimiter, sameOrigin, async (req, res) => {
   // only when an account actually exists; otherwise the challengeId is a
   // random value that can never verify (the pending cookie holds null).
   const generic = challengeId => ({ ok: true, message: 'If an account exists for that email, a verification code has been sent. It is valid for 10 minutes.', challengeId });
-  const localUser = EMAIL_RE.test(normalizedEmail) ? store.find('users', u => u.email.toLowerCase() === normalizedEmail)[0] : null;
+  const localUser = EMAIL_RE.test(normalizedEmail) ? (await store.find('users', u => u.email.toLowerCase() === normalizedEmail))[0] : null;
   if (!localUser || !isSupabaseConfigured() || !otp.isOtpConfigured()) {
     // No account (or auth not configured): same response, no cookie that
     // could distinguish the case. A pending cookie with a null challenge
@@ -1057,7 +1087,7 @@ app.post('/api/auth/reset/verify', otpLimiter, sameOrigin, async (req, res) => {
   if (result.status === 'expired') return res.status(410).json({ error: 'This code has expired. Request a new one.' });
   if (result.status === 'too_many_attempts') return res.status(429).json({ error: 'Too many incorrect attempts. Request a new code.' });
   if (result.status !== 'ok') return res.status(400).json({ error: 'This code is no longer valid. Request a new one.' });
-  const user = store.get('users', pending.localUserId);
+  const user = await store.get('users', pending.localUserId);
   if (!user) return res.status(401).json({ error: 'Your reset session expired. Request a new code.' });
   // Authorise the password change: a fresh pending token flagged resetVerified.
   setPendingCookie(res, { email: user.email, supabaseUserId: pending.supabaseUserId || null, localUserId: user.id, purpose: 'reset', challengeId: null, resetVerified: true });
@@ -1071,7 +1101,7 @@ app.post('/api/auth/reset', authLimiter, sameOrigin, async (req, res) => {
   if (!pending || pending.purpose !== 'reset' || !pending.resetVerified || !pending.localUserId) {
     return res.status(401).json({ error: 'Your reset session expired. Request a new code.' });
   }
-  const user = store.get('users', pending.localUserId);
+  const user = await store.get('users', pending.localUserId);
   if (!user) return res.status(401).json({ error: 'Your reset session expired. Request a new code.' });
   if (!isSupabaseConfigured()) return res.status(503).json({ error: 'Password reset is unavailable right now. Try again later.' });
   const admin = getAdminClient();
@@ -1097,23 +1127,23 @@ app.post('/api/auth/reset', authLimiter, sameOrigin, async (req, res) => {
     }
     supabaseUserId = created.user.id;
   }
-  store.update('users', user.id, { supabaseId: supabaseUserId, passwordHash: null, emailVerified: true, emailVerifiedAt: new Date().toISOString() });
-  destroyUserSessions(user.id); // every existing session is invalidated
+  await store.update('users', user.id, { supabaseId: supabaseUserId, passwordHash: null, emailVerified: true, emailVerifiedAt: new Date().toISOString() });
+  await invalidateUserSessions(user.id); // every existing session is invalidated
   clearPendingCookie(res);
-  audit(user, 'password_reset', null, `Password reset for ${user.email}`);
+  await audit(user, 'password_reset', null, `Password reset for ${user.email}`);
   res.json({ ok: true, message: 'Password updated. Sign in with your new password.' });
 });
-app.get('/api/auth/me', (req, res) => { const u = currentUser(req); if (!u) return res.status(401).json({ error: 'Not signed in.' }); res.json({ user: publicUser(u) }); });
-app.patch('/api/auth/profile', requireAuth, (req, res) => {
+app.get('/api/auth/me', async (req, res) => { const u = await currentUser(req); if (!u) return res.status(401).json({ error: 'Not signed in.' }); res.json({ user: publicUser(u) }); });
+app.patch('/api/auth/profile', requireAuth, async (req, res) => {
   const { name, phone } = req.body || {};
   if (name && String(name).trim().length < 2) return res.status(400).json({ error: 'Enter your full name.' });
   if (phone && !/^\+?[0-9\s\-()]{7,16}$/.test(String(phone))) return res.status(400).json({ error: 'Enter a valid phone number.' });
-  const updated = store.update('users', req.user.id, { ...(name ? { name: String(name).trim() } : {}), ...(phone !== undefined ? { phone: String(phone) } : {}) });
+  const updated = await store.update('users', req.user.id, { ...(name ? { name: String(name).trim() } : {}), ...(phone !== undefined ? { phone: String(phone) } : {}) });
   res.json({ user: publicUser(updated) });
 });
-app.post('/api/auth/deletion-request', requireAuth, (req, res) => {
-  const r = store.insert('deletionRequests', { id: newId('del'), userId: req.user.id, email: req.user.email, at: new Date().toISOString(), status: 'pending' });
-  audit(req.user, 'deletion_requested', null, 'Citizen requested account deletion');
+app.post('/api/auth/deletion-request', requireAuth, async (req, res) => {
+  const r = await store.insert('deletionRequests', { id: newId('del'), userId: req.user.id, email: req.user.email, at: new Date().toISOString(), status: 'pending' });
+  await audit(req.user, 'deletion_requested', null, 'Citizen requested account deletion');
   res.status(201).json({ ok: true, id: r.id });
 });
 function publicUser(u) { return { id: u.id, name: u.name, email: u.email, phone: u.phone || '', role: u.role || null, emailVerified: !!u.emailVerified, createdAt: u.createdAt }; }
@@ -1143,35 +1173,38 @@ app.post('/api/reports', requireAuth, submitLimiter, upload.single('photo'), asy
     if (!Number.isFinite(la) || !Number.isFinite(ln) || la < 12.7 || la > 13.4 || ln < 77.3 || ln > 77.9) return res.status(400).json({ error: 'Choose a location in Bengaluru on the map.' });
     if (!['email', 'phone', 'none'].includes(contactPreference)) return res.status(400).json({ error: 'Choose a contact preference.' });
     const today = new Date().toISOString().slice(0, 10);
-    const todays = store.find('reports', r => r.userId === req.user.id && r.createdAt.slice(0, 10) === today);
+    const todays = await store.find('reports', r => r.userId === req.user.id && r.createdAt.slice(0, 10) === today);
     if (todays.length >= (appConfig.limits.maxReportsPerUserPerDay || 10)) return res.status(429).json({ error: 'Daily report limit reached. Please try again tomorrow.' });
     let photoPath = null;
     if (req.file) {
       const sniffed = sniffMime(req.file.buffer);
       if (!sniffed || !appConfig.limits.allowedPhotoMime.includes(sniffed)) return res.status(400).json({ error: 'Photo must be a JPEG, PNG, or WebP image.' });
       const { buffer } = await stripMetadata(req.file.buffer, sniffed);
-      const ext = sniffed === 'image/jpeg' ? 'jpg' : sniffed === 'image/png' ? 'png' : 'webp';
-      const fname = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
-      fs.writeFileSync(path.join(UPLOAD_DIR, fname), buffer);
-      photoPath = fname;
+      try {
+        photoPath = await storage.uploadPhoto(buffer, sniffed);
+      } catch (e) {
+        console.error('[upload] photo storage failed:', (e && e.message) || e);
+        return res.status(502).json({ error: 'Photo storage is unavailable right now. Try again in a minute, or submit without a photo.' });
+      }
     }
     const ref = newReferenceId();
     const now = new Date().toISOString();
     const report = { id: newId('rep'), ref, userId: req.user.id, category, title: String(title).trim(), description: String(description).trim(), address: String(address || '').slice(0, 300), lat: la, lng: ln, contactPreference, consentContact: true, consentMap: consentMap === 'true' || consentMap === true, mapApproved: false, status: 'submitted', statusReason: '', photoPath, timeline: [{ at: now, status: 'submitted', note: 'Report submitted.', source: 'platform team' }], internalNotes: [], supporterIds: [], escalated: false, duplicateOf: null, publicSummary: '', source: 'platform team', createdAt: now, updatedAt: now, resolvedAt: null };
-    store.insert('reports', report);
-    audit(req.user, 'report_submitted', report.id, `Report ${ref} submitted`);
+    await store.insert('reports', report);
+    await audit(req.user, 'report_submitted', report.id, `Report ${ref} submitted`);
     res.status(201).json({ ok: true, ref, report: citizenReport(report, true, req.user.id) });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Could not save the report. Your form entries are preserved — please try again.' }); }
 });
-app.get('/api/reports/nearby', (req, res) => {
+app.get('/api/reports/nearby', async (req, res) => {
   const la = parseFloat(req.query.lat), ln = parseFloat(req.query.lng);
   if (!Number.isFinite(la) || !Number.isFinite(ln)) return res.status(400).json({ error: 'Valid lat and lng are required.' });
   const cat = String(req.query.category || '').trim();
   const maxMetres = Math.min(1500, Math.max(100, parseInt(req.query.radius, 10) || 350));
-  const user = currentUser(req);
+  // Optional identity only: fail soft to anonymous.
+  const user = await currentUser(req).catch(() => null);
   const userId = user ? user.id : null;
   const closedSet = new Set(['closed', 'rejected', 'duplicate']);
-  const matches = store.all('reports')
+  const matches = (await store.all('reports'))
     .filter(r => r.lat != null && r.lng != null && !closedSet.has(r.status))
     .filter(r => !cat || r.category === cat)
     .filter(r => (r.consentMap && r.mapApproved) || (userId && r.userId === userId))
@@ -1199,19 +1232,19 @@ app.get('/api/reports/nearby', (req, res) => {
     });
   res.json(matches);
 });
-app.get('/api/reports/mine', requireAuth, (req, res) => {
-  const rows = store.find('reports', r => r.userId === req.user.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+app.get('/api/reports/mine', requireAuth, async (req, res) => {
+  const rows = (await store.find('reports', r => r.userId === req.user.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   res.json(rows.map(r => citizenReport(r, true, req.user.id)));
 });
-app.get('/api/reports/:ref', trackLimiter, requireAuth, (req, res) => {
-  const r = store.find('reports', x => x.ref === req.params.ref.toUpperCase())[0];
+app.get('/api/reports/:ref', trackLimiter, requireAuth, async (req, res) => {
+  const r = (await store.find('reports', x => x.ref === req.params.ref.toUpperCase()))[0];
   if (!r) return res.status(404).json({ error: 'No report found with that reference ID.' });
   const isStaff = req.user.role && STAFF_ROLES.includes(req.user.role);
   if (r.userId !== req.user.id && !isStaff) return res.status(403).json({ error: 'This report belongs to another account.' });
   res.json(citizenReport(r, true, req.user.id));
 });
-app.post('/api/reports/:ref/support', requireAuth, (req, res) => {
-  const r = store.find('reports', x => x.ref === req.params.ref.toUpperCase())[0];
+app.post('/api/reports/:ref/support', requireAuth, async (req, res) => {
+  const r = (await store.find('reports', x => x.ref === req.params.ref.toUpperCase()))[0];
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const isPublic = !!(r.consentMap && r.mapApproved);
   if (!isPublic && r.userId !== req.user.id) return res.status(403).json({ error: 'This report cannot be supported publicly.' });
@@ -1225,49 +1258,60 @@ app.post('/api/reports/:ref/support', requireAuth, (req, res) => {
     supporters.push(req.user.id);
     supportedByMe = true;
   }
-  store.update('reports', r.id, { supporterIds: supporters });
-  audit(req.user, supportedByMe ? 'report_supported' : 'report_support_removed', r.id, `Support count=${supporters.length}`);
+  await store.update('reports', r.id, { supporterIds: supporters });
+  await audit(req.user, supportedByMe ? 'report_supported' : 'report_support_removed', r.id, `Support count=${supporters.length}`);
   res.json({ ok: true, ref: r.ref, supportersCount: supporters.length, supportedByMe });
 });
-app.get('/api/files/:name', requireAuth, (req, res) => {
+app.get('/api/files/:name', requireAuth, async (req, res) => {
   const name = path.basename(req.params.name);
-  const r = store.find('reports', x => x.photoPath === name)[0];
+  const r = (await store.find('reports', x => x.photoPath === name))[0];
   if (!r) return res.status(404).json({ error: 'File not found.' });
   const isStaff = req.user.role && STAFF_ROLES.includes(req.user.role);
   if (r.userId !== req.user.id && !isStaff) return res.status(403).json({ error: 'Not authorised to view this file.' });
-  res.sendFile(path.join(UPLOAD_DIR, name));
+  const file = await storage.downloadPhoto(name);
+  if (!file) return res.status(404).json({ error: 'File not found.' });
+  res.setHeader('Content-Type', file.mime || sniffMime(file.buffer) || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.send(file.buffer);
 });
-app.post('/api/reports/:ref/info-response', requireAuth, (req, res) => {
-  const r = store.find('reports', x => x.ref === req.params.ref.toUpperCase())[0];
+app.post('/api/reports/:ref/info-response', requireAuth, async (req, res) => {
+  const r = (await store.find('reports', x => x.ref === req.params.ref.toUpperCase()))[0];
   if (!r || r.userId !== req.user.id) return res.status(404).json({ error: 'Report not found.' });
   const note = String((req.body || {}).note || '').trim();
   if (note.length < 3) return res.status(400).json({ error: 'Enter the requested information.' });
   const now = new Date().toISOString();
   const timeline = [...(r.timeline || []), { at: now, status: r.status, note: `Reporter replied: ${note.slice(0, 500)}`, source: 'platform team' }];
-  store.update('reports', r.id, { timeline });
-  audit(req.user, 'info_response', r.id, 'Reporter replied to an information request');
+  await store.update('reports', r.id, { timeline });
+  await audit(req.user, 'info_response', r.id, 'Reporter replied to an information request');
   res.json({ ok: true });
 });
 
 // ---------- staff API ----------
-app.get('/api/staff/reports', requireStaff(), (req, res) => {
+app.get('/api/staff/reports', requireStaff(), async (req, res) => {
   const { search, category, status, sort, page: pg = 1, perPage = 20 } = req.query;
-  let rows = store.all('reports');
+  let rows = await store.all('reports');
   if (category) rows = rows.filter(r => r.category === category);
   if (status) rows = rows.filter(r => r.status === status);
   if (search) { const q = String(search).toLowerCase(); rows = rows.filter(r => r.ref.toLowerCase().includes(q) || r.title.toLowerCase().includes(q) || r.description.toLowerCase().includes(q)); }
   rows.sort((a, b) => sort === 'oldest' ? a.createdAt.localeCompare(b.createdAt) : b.createdAt.localeCompare(a.createdAt));
   const total = rows.length, pageNum = Math.max(1, parseInt(pg, 10) || 1), per = Math.min(50, Math.max(1, parseInt(perPage, 10) || 20));
   const slice = rows.slice((pageNum - 1) * per, pageNum * per);
-  res.json({ total, page: pageNum, perPage: per, reports: slice.map(r => ({ id: r.id, ...citizenReport(r, false), reporterName: (store.get('users', r.userId) || {}).name || '—', internalNotes: r.internalNotes || [], assignedTo: r.assignedTo || null, flaggedAbuse: !!r.flaggedAbuse })) });
+  const reporterNames = new Map();
+  for (const r of slice) {
+    if (!reporterNames.has(r.userId)) {
+      const u = await store.get('users', r.userId);
+      reporterNames.set(r.userId, (u || {}).name || '—');
+    }
+  }
+  res.json({ total, page: pageNum, perPage: per, reports: slice.map(r => ({ id: r.id, ...citizenReport(r, false), reporterName: reporterNames.get(r.userId), internalNotes: r.internalNotes || [], assignedTo: r.assignedTo || null, flaggedAbuse: !!r.flaggedAbuse })) });
 });
-app.get('/api/staff/reports/:id', requireStaff(), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.get('/api/staff/reports/:id', requireStaff(), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
-  res.json({ ...citizenReport(r, false), reporterName: (store.get('users', r.userId) || {}).name || '—', reporterEmail: (store.get('users', r.userId) || {}).email || '', internalNotes: r.internalNotes || [], assignedTo: r.assignedTo || null, flaggedAbuse: !!r.flaggedAbuse, infoRequests: store.find('infoRequests', i => i.reportId === r.id) });
+  res.json({ ...citizenReport(r, false), reporterName: (await store.get('users', r.userId) || {}).name || '—', reporterEmail: (await store.get('users', r.userId) || {}).email || '', internalNotes: r.internalNotes || [], assignedTo: r.assignedTo || null, flaggedAbuse: !!r.flaggedAbuse, infoRequests: await store.find('infoRequests', i => i.reportId === r.id) });
 });
-app.patch('/api/staff/reports/:id', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.patch('/api/staff/reports/:id', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const { status, reason, note, assignedTo, publicSummary } = req.body || {};
   const patch = {};
@@ -1279,112 +1323,112 @@ app.patch('/api/staff/reports/:id', requireStaff('super_admin', 'department_admi
     patch.timeline = [...(r.timeline || []), { at: new Date().toISOString(), status, note: (note || patch.statusReason || STATUSES[status]), source: 'platform team' }];
   }
   if (assignedTo !== undefined) {
-    const assignee = assignedTo ? store.get('users', assignedTo) : null;
+    const assignee = assignedTo ? await store.get('users', assignedTo) : null;
     if (assignedTo && (!assignee || !assignee.role)) return res.status(400).json({ error: 'Assign only to an authorised staff member.' });
     patch.assignedTo = assignedTo || null;
     if (assignedTo && r.status === 'submitted') { patch.status = 'assigned'; patch.timeline = [...(patch.timeline || r.timeline || []), { at: new Date().toISOString(), status: 'assigned', note: `Assigned to ${assignee.name}.`, source: 'platform team' }]; }
   }
   if (publicSummary !== undefined) patch.publicSummary = String(publicSummary).slice(0, 300);
-  const updated = store.update('reports', r.id, patch);
-  audit(req.user, 'report_updated', r.id, `Status=${patch.status || r.status}${patch.assignedTo ? ' assigned' : ''}`);
+  const updated = await store.update('reports', r.id, patch);
+  await audit(req.user, 'report_updated', r.id, `Status=${patch.status || r.status}${patch.assignedTo ? ' assigned' : ''}`);
   res.json({ ok: true, report: updated });
 });
-app.post('/api/staff/reports/:id/notes', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/notes', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const note = String((req.body || {}).note || '').trim();
   if (note.length < 2) return res.status(400).json({ error: 'Enter a note.' });
   const notes = [...(r.internalNotes || []), { at: new Date().toISOString(), authorId: req.user.id, authorName: req.user.name, note: note.slice(0, 1000) }];
-  store.update('reports', r.id, { internalNotes: notes });
-  audit(req.user, 'internal_note_added', r.id, 'Internal note added (not visible to citizens)');
+  await store.update('reports', r.id, { internalNotes: notes });
+  await audit(req.user, 'internal_note_added', r.id, 'Internal note added (not visible to citizens)');
   res.json({ ok: true, notes });
 });
-app.post('/api/staff/reports/:id/info-request', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/info-request', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const q = String((req.body || {}).question || '').trim();
   if (q.length < 3) return res.status(400).json({ error: 'Enter the question for the reporter.' });
-  store.insert('infoRequests', { id: newId('info'), reportId: r.id, question: q.slice(0, 500), at: new Date().toISOString(), by: req.user.id, status: 'open' });
+  await store.insert('infoRequests', { id: newId('info'), reportId: r.id, question: q.slice(0, 500), at: new Date().toISOString(), by: req.user.id, status: 'open' });
   const now = new Date().toISOString();
-  store.update('reports', r.id, { status: 'more_info', statusReason: q.slice(0, 500), timeline: [...(r.timeline || []), { at: now, status: 'more_info', note: `More information requested: ${q.slice(0, 300)}`, source: 'platform team' }] });
-  audit(req.user, 'info_requested', r.id, 'Information requested from reporter');
+  await store.update('reports', r.id, { status: 'more_info', statusReason: q.slice(0, 500), timeline: [...(r.timeline || []), { at: now, status: 'more_info', note: `More information requested: ${q.slice(0, 300)}`, source: 'platform team' }] });
+  await audit(req.user, 'info_requested', r.id, 'Information requested from reporter');
   res.json({ ok: true });
 });
-app.post('/api/staff/reports/:id/duplicate', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/duplicate', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const { duplicateOf, reason } = req.body || {};
-  const target = store.find('reports', x => x.ref === String(duplicateOf || '').toUpperCase())[0];
+  const target = (await store.find('reports', x => x.ref === String(duplicateOf || '').toUpperCase()))[0];
   if (!target || target.id === r.id) return res.status(400).json({ error: 'Enter the reference ID of the original report.' });
-  store.update('reports', r.id, { status: 'duplicate', duplicateOf: target.ref, statusReason: String(reason || `Duplicate of ${target.ref}`).slice(0, 500), timeline: [...(r.timeline || []), { at: new Date().toISOString(), status: 'duplicate', note: `Marked as duplicate of ${target.ref}.`, source: 'platform team' }] });
-  audit(req.user, 'marked_duplicate', r.id, `Duplicate of ${target.ref}`);
+  await store.update('reports', r.id, { status: 'duplicate', duplicateOf: target.ref, statusReason: String(reason || `Duplicate of ${target.ref}`).slice(0, 500), timeline: [...(r.timeline || []), { at: new Date().toISOString(), status: 'duplicate', note: `Marked as duplicate of ${target.ref}.`, source: 'platform team' }] });
+  await audit(req.user, 'marked_duplicate', r.id, `Duplicate of ${target.ref}`);
   res.json({ ok: true });
 });
-app.post('/api/staff/reports/:id/escalate', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/escalate', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const due = String((req.body || {}).dueDate || '');
-  store.update('reports', r.id, { escalated: true, escalationDue: due || null });
-  audit(req.user, 'escalated', r.id, `Escalated${due ? ' — due ' + due : ''}`);
+  await store.update('reports', r.id, { escalated: true, escalationDue: due || null });
+  await audit(req.user, 'escalated', r.id, `Escalated${due ? ' — due ' + due : ''}`);
   res.json({ ok: true });
 });
-app.post('/api/staff/reports/:id/map-visibility', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/map-visibility', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const approved = (req.body || {}).approved === true;
   if (approved && !r.consentMap) return res.status(400).json({ error: 'The reporter did not consent to the public map.' });
-  store.update('reports', r.id, { mapApproved: approved });
-  audit(req.user, approved ? 'map_approved' : 'map_rejected', r.id, approved ? 'Approved for public map' : 'Rejected for public map');
+  await store.update('reports', r.id, { mapApproved: approved });
+  await audit(req.user, approved ? 'map_approved' : 'map_rejected', r.id, approved ? 'Approved for public map' : 'Rejected for public map');
   res.json({ ok: true });
 });
-app.post('/api/staff/reports/:id/abuse', requireStaff('super_admin', 'department_admin', 'reviewer'), (req, res) => {
-  const r = store.get('reports', req.params.id);
+app.post('/api/staff/reports/:id/abuse', requireStaff('super_admin', 'department_admin', 'reviewer'), async (req, res) => {
+  const r = await store.get('reports', req.params.id);
   if (!r) return res.status(404).json({ error: 'Report not found.' });
   const flagged = (req.body || {}).flagged !== false;
-  store.update('reports', r.id, { flaggedAbuse: flagged });
-  audit(req.user, flagged ? 'abuse_flagged' : 'abuse_cleared', r.id, flagged ? 'Flagged as abusive/inappropriate' : 'Abuse flag cleared');
+  await store.update('reports', r.id, { flaggedAbuse: flagged });
+  await audit(req.user, flagged ? 'abuse_flagged' : 'abuse_cleared', r.id, flagged ? 'Flagged as abusive/inappropriate' : 'Abuse flag cleared');
   res.json({ ok: true });
 });
-app.get('/api/staff/audit', requireStaff(), (req, res) => {
-  const rows = store.all('auditLog').sort((a, b) => b.at.localeCompare(a.at)).slice(0, 200);
+app.get('/api/staff/audit', requireStaff(), async (req, res) => {
+  const rows = (await store.all('auditLog')).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 200);
   res.json(rows);
 });
-app.get('/api/staff/export.csv', requireStaff('super_admin', 'department_admin'), (req, res) => {
-  const rows = store.all('reports');
-  audit(req.user, 'export_csv', null, `Exported ${rows.length} reports (CSV)`);
+app.get('/api/staff/export.csv', requireStaff('super_admin', 'department_admin'), async (req, res) => {
+  const rows = await store.all('reports');
+  await audit(req.user, 'export_csv', null, `Exported ${rows.length} reports (CSV)`);
   const head = 'ref,category,status,created_at,resolved_at,address\n';
   const body = rows.map(r => [r.ref, r.category, r.status, r.createdAt, r.resolvedAt || '', `"${String(r.address || '').replace(/"/g, '""')}"`].join(',')).join('\n');
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="namma-civic-reports.csv"');
   res.send(head + body);
 });
-app.post('/api/staff/invite', requireStaff('super_admin', 'department_admin'), (req, res) => {
+app.post('/api/staff/invite', requireStaff('super_admin', 'department_admin'), async (req, res) => {
   const { email, role } = req.body || {};
   if (!EMAIL_RE.test(String(email || ''))) return res.status(400).json({ error: 'Enter a valid email address.' });
   if (!STAFF_ROLES.includes(role)) return res.status(400).json({ error: 'Choose a valid role.' });
   if (role === 'super_admin' && req.user.role !== 'super_admin') return res.status(403).json({ error: 'Only a super admin can invite another super admin.' });
   const code = crypto.randomBytes(6).toString('hex').toUpperCase();
-  const inv = store.insert('invites', { id: newId('inv'), email: String(email).toLowerCase(), role, code, used: false, createdBy: req.user.id, createdAt: new Date().toISOString() });
-  audit(req.user, 'staff_invited', null, `Invited ${email} as ${role}`);
+  const inv = await store.insert('invites', { id: newId('inv'), email: String(email).toLowerCase(), role, code, used: false, createdBy: req.user.id, createdAt: new Date().toISOString() });
+  await audit(req.user, 'staff_invited', null, `Invited ${email} as ${role}`);
   res.status(201).json({ ok: true, invite: { email: inv.email, role: inv.role, code: inv.code, note: 'Share this code with the invitee. They register with this email; the role is applied server-side on registration.' } });
 });
-app.get('/api/staff/users', requireStaff('super_admin', 'department_admin'), (req, res) => {
-  res.json(store.all('users').map(u => publicUser(u)));
+app.get('/api/staff/users', requireStaff('super_admin', 'department_admin'), async (req, res) => {
+  res.json((await store.all('users')).map(u => publicUser(u)));
 });
-app.patch('/api/staff/users/:id/role', requireStaff('super_admin'), (req, res) => {
+app.patch('/api/staff/users/:id/role', requireStaff('super_admin'), async (req, res) => {
   const { role } = req.body || {};
   if (role !== null && !STAFF_ROLES.includes(role)) return res.status(400).json({ error: 'Choose a valid role or null to remove staff access.' });
-  const u = store.get('users', req.params.id);
+  const u = await store.get('users', req.params.id);
   if (!u) return res.status(404).json({ error: 'User not found.' });
-  store.update('users', u.id, { role: role || null });
-  audit(req.user, 'role_changed', null, `Role of ${u.email} set to ${role || 'none'}`);
+  await store.update('users', u.id, { role: role || null });
+  await audit(req.user, 'role_changed', null, `Role of ${u.email} set to ${role || 'none'}`);
   res.json({ ok: true });
 });
-app.get('/api/staff/deletion-requests', requireStaff('super_admin'), (req, res) => res.json(store.all('deletionRequests')));
-app.get('/api/staff/backend', requireStaff(), (req, res) => res.json({ backend: store.mode(), firebaseConfigured: store.firebaseConfigured() }));
+app.get('/api/staff/deletion-requests', requireStaff('super_admin'), async (req, res) => res.json(await store.all('deletionRequests')));
+app.get('/api/staff/backend', requireStaff(), async (req, res) => res.json({ backend: store.mode(), firebaseConfigured: store.firebaseConfigured() }));
 
 // ---------- fallback / 404 ----------
-app.use((req, res) => res.status(404).send(layout('Not found', '<section class="section"><div class="container narrow"><h1>Page not found</h1><p>The page you asked for does not exist.</p><p><a class="btn btn-primary" href="/">Go home</a></p></div></section>')));
+app.use(async (req, res) => res.status(404).send(layout('Not found', '<section class="section"><div class="container narrow"><h1>Page not found</h1><p>The page you asked for does not exist.</p><p><a class="btn btn-primary" href="/">Go home</a></p></div></section>')));
 app.use((err, req, res, next) => {
   if (err && err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'Photo must be 5 MB or smaller.' });
   console.error(err);
